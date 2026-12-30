@@ -3,8 +3,9 @@
 
 - 触发时间由 workflow 的 cron 决定（北京时间 07:33）；
 - 衢州 AQI 来自 WAQI（与天气页同源），取 data.aqi，严格大于 130 才提醒；
+  内容形如 261230衢州🔴152（日期 + 城市 + 等级颜色 emoji + AQI）；
 - 当天有可转债申购时提醒申购名称；
-- 两项都有时合并推送一条，都没有时不推送；
+- 两项都有时合并推送一条（AQI 在前），都没有时不推送；
 - 正文末尾的 U 是钉钉机器人的关键词，不能删；
 - 某个数据源失败时，另一项照常推送，最后以非零退出码标红任务。
 """
@@ -27,6 +28,16 @@ RETRIES = 3
 
 WEEKDAYS = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
 KZZ_API = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+
+# AQI 等级颜色 emoji，和天气页 AQI 数字的颜色（site.css 的 .aqi-c1 ~ .aqi-c6）一致
+AQI_LEVELS = [
+    (50, "🟢"),  # 优
+    (100, "🟡"),  # 良
+    (150, "🟠"),  # 轻度污染
+    (200, "🔴"),  # 中度污染
+    (300, "🟣"),  # 重度污染
+    (float("inf"), "🟤"),  # 严重污染
+]
 
 # WAQI 的衢州监测站，与天气页 fetch_data.py 保持一致
 WAQI_CITY = "quzhou"
@@ -100,13 +111,25 @@ def format_kzz(rows: list[dict], today: datetime) -> str:
     return f"{today.month}月{today.day}日{WEEKDAYS[today.weekday()]}的{names}"
 
 
-def build_message(kzz_text: str | None, aqi: int | float | None) -> tuple[str, str] | None:
+def aqi_emoji(aqi: int | float) -> str:
+    for limit, emoji in AQI_LEVELS:
+        if aqi <= limit:
+            return emoji
+    return AQI_LEVELS[-1][1]
+
+
+def format_aqi(aqi: int | float, now: datetime) -> str:
+    """例如 261230衢州🔴152。"""
+    return f"{now:%y%m%d}衢州{aqi_emoji(aqi)}{aqi}"
+
+
+def build_message(kzz_text: str | None, aqi_text: str | None) -> tuple[str, str] | None:
     """拼出钉钉 markdown 消息的 (title, text)；没有任何内容时返回 None。"""
     parts = []
+    if aqi_text:
+        parts.append(aqi_text)
     if kzz_text:
         parts.append(kzz_text)
-    if aqi is not None:
-        parts.append(f"衢州aqi{aqi}")
     if not parts:
         return None
     title = "；".join(parts)
@@ -150,12 +173,12 @@ def main() -> int:
         failed = True
         print(f"可转债接口失败：{exc}", file=sys.stderr)
 
-    aqi_alert: int | float | None = None
+    aqi_alert: str | None = None
     try:
         aqi = fetch_aqi()
         if aqi > AQI_THRESHOLD:
-            aqi_alert = aqi
-            print(f"衢州 AQI = {aqi}，大于 {AQI_THRESHOLD}，需要提醒。")
+            aqi_alert = format_aqi(aqi, now)
+            print(f"衢州 AQI = {aqi}，大于 {AQI_THRESHOLD}，需要提醒：{aqi_alert}")
         else:
             print(f"衢州 AQI = {aqi}，未超过 {AQI_THRESHOLD}，不提醒。")
     except Exception as exc:  # noqa: BLE001 - 失败要让任务变红，但不影响可转债推送
