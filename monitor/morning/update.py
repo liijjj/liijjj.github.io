@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""每天早间检查衢州 AQI 与可转债申购，满足条件时合并成一条钉钉消息。
+"""检查衢州 AQI 与可转债申购，满足条件时推送钉钉。
 
-- 触发时间由 workflow 的 cron 决定（北京时间 07:33）；
-- 衢州 AQI 来自 WAQI（与天气页同源），取 data.aqi，严格大于 130 才提醒；
-- 当天有可转债申购时提醒「有新债」；
+- 触发时间由 workflow 的 cron 决定（北京时间 07:33 和 15:33）；
+- morning 模式：检查当天可转债申购（有新债）+ 衢州 AQI；
+- aqi 模式：只检查衢州 AQI（15:33 下午复查用）；
+- 衢州 AQI 来自 WAQI（与天气页同源），取 data.aqi，严格大于 120 才提醒；
+- 当天已经成功推送过含 AQI 的消息后，后面的检查不再推 AQI
+  （只推送了「有新债」不算），日期记在 --state 指定的 JSON 文件里；
 - 两项都有时合并推送一条（可转债在前），标题不带关键词 U；
 - 正文每行带检查时间（YYYYMMDD周XHH:MM），关键词 U 固定在最后一行行末，不能删；
 - 某个数据源失败时，另一项照常推送，最后以非零退出码标红任务。
@@ -16,6 +19,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -24,6 +28,7 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 CST = timezone(timedelta(hours=8))
 USER_AGENT = "liijjj-morning/1.0 (+https://github.com/liijjj/liijjj.github.io)"
@@ -45,7 +50,7 @@ AQI_LEVELS = [
 
 # WAQI 的衢州监测站，与天气页 fetch_data.py 保持一致
 WAQI_CITY = "quzhou"
-AQI_THRESHOLD = 130
+AQI_THRESHOLD = 120
 # 页面瓦片使用的公开 token，同时也是可用的 WAQI API token。
 # 仓库 Secrets 里配置了 AQICN_TOKEN 时优先使用 Secrets。
 FALLBACK_AQICN_TOKEN = "fcb33ba925bd1ca319369d0eb68a0170054b7b05"
@@ -181,6 +186,27 @@ def build_message(
     return title, text
 
 
+def load_state(path: Path | None) -> dict:
+    if path is None or not path.exists():
+        return {}
+    try:
+        state = json.loads(path.read_text(encoding="utf-8") or "{}")
+    except (OSError, ValueError) as exc:
+        print(f"状态文件读取失败，按空状态处理：{exc}", file=sys.stderr)
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def save_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(
+        json.dumps(state, ensure_ascii=False, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
 def push(webhook: str, title: str, text: str) -> dict:
     message = {"msgtype": "markdown", "markdown": {"title": title, "text": text}}
     request = urllib.request.Request(
@@ -200,39 +226,62 @@ def push(webhook: str, title: str, text: str) -> dict:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="衢州 AQI 与新债的钉钉提醒")
+    parser.add_argument(
+        "--mode",
+        choices=("morning", "aqi"),
+        default="morning",
+        help="morning：新债 + AQI；aqi：只检查 AQI",
+    )
+    parser.add_argument(
+        "--state",
+        default="",
+        help="记录当天是否已推送过 AQI 的 JSON 文件",
+    )
+    args = parser.parse_args()
+
     now = datetime.now(CST)
     today = now.strftime("%Y-%m-%d")
+    state_path = Path(args.state) if args.state else None
+    state = load_state(state_path)
+    aqi_pushed_today = state.get("aqi_pushed_date") == today
     failed = False
 
     kzz_at: datetime | None = None
-    try:
-        rows = fetch_kzz(today)
-        if rows:
-            kzz_at = datetime.now(CST)
-            names = "、".join(
-                str(row.get("SECURITY_NAME_ABBR") or row.get("SECURITY_CODE"))
-                for row in rows
-            )
-            print(f"检测到今日可转债申购：{names}")
-        else:
-            print(f"今日（{today}）没有可转债申购。")
-    except Exception as exc:  # noqa: BLE001 - 失败要让任务变红，但不影响 AQI 推送
-        failed = True
-        print(f"可转债接口失败：{exc}", file=sys.stderr)
+    if args.mode == "morning":
+        try:
+            rows = fetch_kzz(today)
+            if rows:
+                kzz_at = datetime.now(CST)
+                names = "、".join(
+                    str(row.get("SECURITY_NAME_ABBR") or row.get("SECURITY_CODE"))
+                    for row in rows
+                )
+                print(f"检测到今日可转债申购：{names}")
+            else:
+                print(f"今日（{today}）没有可转债申购。")
+        except Exception as exc:  # noqa: BLE001 - 失败要让任务变红，但不影响 AQI 推送
+            failed = True
+            print(f"可转债接口失败：{exc}", file=sys.stderr)
+    else:
+        print("本次只检查 AQI，不检查可转债。")
 
     aqi_alert: int | float | None = None
     aqi_at: datetime | None = None
-    try:
-        aqi = fetch_aqi()
-        aqi_at = datetime.now(CST)
-        if aqi > AQI_THRESHOLD:
-            aqi_alert = aqi
-            print(f"衢州 AQI = {aqi}，大于 {AQI_THRESHOLD}，需要提醒：{format_aqi_line(aqi, aqi_at)}")
-        else:
-            print(f"衢州 AQI = {aqi}，未超过 {AQI_THRESHOLD}，不提醒。")
-    except Exception as exc:  # noqa: BLE001 - 失败要让任务变红，但不影响可转债推送
-        failed = True
-        print(f"WAQI 失败：{exc}", file=sys.stderr)
+    if aqi_pushed_today:
+        print(f"今天（{today}）已经推送过 AQI，本次不再推送 AQI。")
+    else:
+        try:
+            aqi = fetch_aqi()
+            aqi_at = datetime.now(CST)
+            if aqi > AQI_THRESHOLD:
+                aqi_alert = aqi
+                print(f"衢州 AQI = {aqi}，大于 {AQI_THRESHOLD}，需要提醒：{format_aqi_line(aqi, aqi_at)}")
+            else:
+                print(f"衢州 AQI = {aqi}，未超过 {AQI_THRESHOLD}，不提醒。")
+        except Exception as exc:  # noqa: BLE001 - 失败要让任务变红，但不影响可转债推送
+            failed = True
+            print(f"WAQI 失败：{exc}", file=sys.stderr)
 
     message = build_message(kzz_at, aqi_alert, aqi_at)
     if message is None:
@@ -252,6 +301,10 @@ def main() -> int:
         return 1
 
     print(f"钉钉推送成功：{title}")
+    if aqi_alert is not None and state_path is not None:
+        state["aqi_pushed_date"] = today
+        save_state(state_path, state)
+        print(f"已记录今天（{today}）推送过 AQI。")
     return 1 if failed else 0
 
 

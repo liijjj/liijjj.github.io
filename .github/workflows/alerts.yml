@@ -1,0 +1,92 @@
+name: AQI 与新债提醒
+
+on:
+  schedule:
+    # 北京时间每天 07:33：新债 + AQI 检查
+    - cron: '33 23 * * *'
+    # 北京时间每天 15:33：只复查 AQI（当天已推送过 AQI 就不再推）
+    - cron: '33 7 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 手动触发时运行哪套检查
+        type: choice
+        options:
+          - morning
+          - aqi
+        default: morning
+
+permissions:
+  contents: write
+
+concurrency:
+  group: alerts
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载仓库
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 读取提醒状态（state 分支）
+        run: |
+          set -euo pipefail
+          STATE="$RUNNER_TEMP/morning_state.json"
+          rm -f "$STATE"
+          if git ls-remote --exit-code --heads origin state >/dev/null 2>&1; then
+            git fetch --depth=1 origin state
+            if git cat-file -e FETCH_HEAD:morning.json 2>/dev/null; then
+              git show FETCH_HEAD:morning.json > "$STATE"
+            fi
+          fi
+          if [ ! -s "$STATE" ]; then
+            echo '{}' > "$STATE"
+          fi
+          cp "$STATE" "$RUNNER_TEMP/morning_state.before.json"
+          echo "当前状态：$(cat "$STATE")"
+
+      - name: 检查并推送钉钉
+        env:
+          AQICN_TOKEN: ${{ secrets.AQICN_TOKEN }}
+          DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          MODE: ${{ github.event.inputs.mode || (github.event.schedule == '33 7 * * *' && 'aqi' || 'morning') }}
+        run: python monitor/morning/update.py --mode "$MODE" --state "$RUNNER_TEMP/morning_state.json"
+
+      - name: 保存提醒状态到 state 分支
+        if: always()
+        run: |
+          set -euo pipefail
+          STATE="$RUNNER_TEMP/morning_state.json"
+          BEFORE="$RUNNER_TEMP/morning_state.before.json"
+          if [ ! -f "$STATE" ] || cmp -s "$STATE" "$BEFORE"; then
+            echo "状态没有变化，跳过保存。"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # state 分支只保留一个提交，每次覆盖，避免仓库历史膨胀
+          if git ls-remote --exit-code --heads origin state >/dev/null 2>&1; then
+            git fetch --depth=1 origin state
+            git checkout -B state FETCH_HEAD
+          else
+            git checkout --orphan state
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+
+          cp "$STATE" morning.json
+          git add -A
+          if git rev-parse --verify HEAD >/dev/null 2>&1; then
+            git commit --amend --no-edit --date="$(date -R)"
+          else
+            git commit -m "提醒状态快照 $(date -u +%FT%TZ)"
+          fi
+          git push --force origin state

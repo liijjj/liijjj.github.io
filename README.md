@@ -16,10 +16,11 @@
 
 天气页会显示**真实的数据时间**：超过 90 分钟标黄、超过 270 分钟标红，不会假装数据是新的。
 
-每天 07:33（北京时间）的「早间提醒」检查两项并合并成一条钉钉消息（可转债在前）：
-当天有可转债申购时提醒「有新债」；衢州 AQI（WAQI 的 `data.aqi`，与天气页显示一致）
-严格大于 130 时提醒。标题不带关键词 `U`，正文每行带检查时间，`U` 固定在最后一行行末。
-两项都有时：
+每天北京时间 07:33 和 15:33 各检查一次：07:33 检查当天可转债申购（有新债）和衢州 AQI，
+15:33 只复查 AQI。衢州 AQI（WAQI 的 `data.aqi`，与天气页显示一致）严格大于 120 才提醒。
+当天已经成功推送过含 AQI 的消息后，后面的检查不再推 AQI（只推了「有新债」不算）；
+是否已推送记录在 `state` 分支的 `morning.json` 里（`{"aqi_pushed_date":"2026-12-30"}`）。
+标题不带关键词 `U`，正文每行带检查时间，`U` 固定在最后一行行末。两项都有时：
 
 ```
 标题：1230周三有债、衢气🔴152
@@ -29,7 +30,7 @@
 
 只有 AQI 时标题为 `1230周三衢气🔴152`，正文为 `20261230周三07:34衢州aqi=🔴152U`；
 只有新债时标题为 `1230周三有债`，正文为 `20261230周三07:33有新债U`。
-都没有就不推送；某一项抓取失败时另一项照常推送，任务在 Actions 里标红。
+不满足条件就不推送；某一项抓取失败时另一项照常推送，任务在 Actions 里标红。
 标题里的颜色 emoji 与天气页 AQI 等级色一致：优 🟢、良 🟡、轻度污染 🟠、
 中度污染 🔴、重度污染 🟣、严重污染 🟤。
 
@@ -46,14 +47,14 @@ assets/
   icon.jpg                  站点图标
 monitor/weather/quzhou/     天气页 + 抓取脚本 + requirements.txt
 monitor/finance/cn/kzz/     可转债页（iframe）
-monitor/morning/            早间提醒脚本（AQI + 可转债 → 钉钉）
+monitor/morning/            提醒脚本（新债 + 衢州 AQI → 钉钉）
 monitor/blog/               博客索引页 + 抓取脚本 + posts.json
 index.html 404.html         由 build.py 生成，不要手改
 .github/workflows/
   fetch_weather.yml         每小时抓数据 → 推送到 data 分支
   build-pages.yml           push 后重新生成首页
   blog-index.yml            每周一更新博客索引
-  morning-alert.yml         每天 07:33 早间提醒（AQI + 可转债）→ 钉钉
+  alerts.yml                每天 07:33（新债 + AQI）与 15:33（只查 AQI）→ 钉钉
 ```
 
 ## 数据放在哪
@@ -77,8 +78,11 @@ weather/quzhou/meta.json          本次抓取时间、各接口成功/失败
 抓取失败时不会假装更新过。`meta.json` 只用来排错。
 
 可转债页面目前直接 iframe 嵌入东方财富的「新股申购 - 可转债」页面，
-所以永远是最新的。每天 07:33 的早间提醒由 `monitor/morning/update.py` 负责，
-只有 AQI > 130 或当天有可转债申购时才推送钉钉。
+所以永远是最新的。每天 07:33 和 15:33 的提醒由 `monitor/morning/update.py` 负责，
+只有 AQI > 120 或（07:33 那次）当天有可转债申购时才推送钉钉。
+
+`state` 分支只存一个 `morning.json`，记录当天是否已经推送过 AQI；
+和 `data` 分支一样，每次 `--amend` + 强制推送覆盖，历史永远只有一个提交。
 
 ## 新增一个页面
 
@@ -117,7 +121,7 @@ python -m http.server 8000
 | `QWEATHER_KEY` | 和风天气 API Key |
 | `QWEATHER_DOMAIN` | 和风天气的 API 域名 |
 | `AQICN_TOKEN` | WAQI / aqicn.org 的 API token（天气页与早间 AQI 提醒共用；未配置时用页面里那个公开 token） |
-| `DINGTALK_WEBHOOK` | 早间提醒（AQI + 可转债申购）的钉钉机器人地址，消息关键词 `U` |
+| `DINGTALK_WEBHOOK` | 提醒（AQI + 可转债申购）的钉钉机器人地址，消息关键词 `U` |
 
 空气质量的全部内容（AQI、污染物分指数、未来三天预报、地图瓦片）都来自 WAQI，
 采用美国 EPA 口径。地图瓦片 token 是公开的，写在 `assets/weather.js` 里（瓦片服务要求把 token 放在 URL 中）。
