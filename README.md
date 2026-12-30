@@ -11,10 +11,15 @@
 | 页面 | 更新方式 | 数据来源 |
 | --- | --- | --- |
 | 衢州天气 | 每小时第 7 分钟 | 和风天气（实况、24 小时预报、分钟级降水、预警）+ WAQI（空气质量） |
-| 可转债 | 页面直接 iframe 嵌入 | 东方财富；每天 07:33 检查申购日并推送钉钉 |
+| 可转债 | 页面直接 iframe 嵌入 | 东方财富；每天 07:33 有申购时随早间提醒推送钉钉 |
 | 阮一峰博客 | 每周一 03:17 抓取一次索引 | 阮一峰博客（只存标题、日期、原文链接） |
 
 天气页会显示**真实的数据时间**：超过 90 分钟标黄、超过 270 分钟标红，不会假装数据是新的。
+
+每天 07:33（北京时间）的「早间提醒」检查两项并合并成一条钉钉消息：
+衢州 AQI（WAQI 的 `data.aqi`，与天气页显示一致）严格大于 130 时附上 `衢州aqi{数值}`，
+当天有可转债申购时附上申购名称。两项都没有就不推送；某一项抓取失败时另一项照常推送，
+任务在 Actions 里标红。
 
 ## 目录结构
 
@@ -28,14 +33,15 @@ assets/
   blog.css                  阮一峰博客索引页
   icon.jpg                  站点图标
 monitor/weather/quzhou/     天气页 + 抓取脚本 + requirements.txt
-monitor/finance/cn/kzz/     可转债页（iframe）+ 钉钉提醒脚本
+monitor/finance/cn/kzz/     可转债页（iframe）
+monitor/morning/            早间提醒脚本（AQI + 可转债 → 钉钉）
 monitor/blog/               博客索引页 + 抓取脚本 + posts.json
 index.html 404.html         由 build.py 生成，不要手改
 .github/workflows/
   fetch_weather.yml         每小时抓数据 → 推送到 data 分支
   build-pages.yml           push 后重新生成首页
   blog-index.yml            每周一更新博客索引
-  monitor-finance-cn-kzz-update.yml
+  morning-alert.yml         每天 07:33 早间提醒（AQI + 可转债）→ 钉钉
 ```
 
 ## 数据放在哪
@@ -59,7 +65,8 @@ weather/quzhou/meta.json          本次抓取时间、各接口成功/失败
 抓取失败时不会假装更新过。`meta.json` 只用来排错。
 
 可转债页面目前直接 iframe 嵌入东方财富的「新股申购 - 可转债」页面，
-所以永远是最新的；Actions 里只保留每天 07:33 的新债提醒。
+所以永远是最新的。每天 07:33 的早间提醒由 `monitor/morning/update.py` 负责，
+只有 AQI > 130 或当天有可转债申购时才推送钉钉。
 
 ## 新增一个页面
 
@@ -97,8 +104,8 @@ python -m http.server 8000
 | --- | --- |
 | `QWEATHER_KEY` | 和风天气 API Key |
 | `QWEATHER_DOMAIN` | 和风天气的 API 域名 |
-| `AQICN_TOKEN` | WAQI / aqicn.org 的 API token（未配置时用页面里那个公开 token） |
-| `DINGTALK_WEBHOOK` | 可转债申购提醒的钉钉机器人地址 |
+| `AQICN_TOKEN` | WAQI / aqicn.org 的 API token（天气页与早间 AQI 提醒共用；未配置时用页面里那个公开 token） |
+| `DINGTALK_WEBHOOK` | 早间提醒（AQI + 可转债申购）的钉钉机器人地址，消息关键词 `U` |
 
 空气质量的全部内容（AQI、污染物分指数、未来三天预报、地图瓦片）都来自 WAQI，
 采用美国 EPA 口径。地图瓦片 token 是公开的，写在 `assets/weather.js` 里（瓦片服务要求把 token 放在 URL 中）。

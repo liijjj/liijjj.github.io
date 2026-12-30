@@ -1,8 +1,8 @@
-name: 可转债申购提醒
+name: 早间提醒
 
 on:
   schedule:
-    # 北京时间每天 07:33
+    # 北京时间每天 07:33：衢州 AQI > 130 和当天可转债申购合并成一条钉钉消息
     - cron: '33 23 * * *'
   workflow_dispatch:
 
@@ -21,7 +21,8 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 检查今日新债并推送
+      - name: 检查 AQI 与可转债并推送
         env:
+          AQICN_TOKEN: ${{ secrets.AQICN_TOKEN }}
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
-        run: python monitor/finance/cn/kzz/update.py
+        run: python monitor/morning/update.py
