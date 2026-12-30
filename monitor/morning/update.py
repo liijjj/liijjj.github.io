@@ -2,10 +2,11 @@
 """每天早间检查衢州 AQI 与可转债申购，满足条件时合并成一条钉钉消息。
 
 - 触发时间由 workflow 的 cron 决定（北京时间 07:33）；
-- 衢州 AQI 来自 WAQI（与天气页同源），取 data.aqi，严格大于 130 才提醒；
-  内容形如 261230衢州🔴152（日期 + 城市 + 等级颜色 emoji + AQI）；
-- 当天有可转债申购时提醒申购名称；
-- 两项都有时合并推送一条（AQI 在前），都没有时不推送；
+- 衢州 AQI 来自 WAQI（与天气页同源），取 data.aqi，严格大于 130 才提醒，
+  内容形如 1230衢aqi🔴152（月日 + 城市 + aqi + 等级颜色 emoji + 数值）；
+- 当天有可转债申购时提醒 1230三有债（月日 + 周几 + 有债）；
+- 两项都有时合并推送一条（可转债在前），标题共用开头的日期：
+  1230三有债、衢aqi🔴152；正文两行各带日期。都没有时不推送；
 - 正文末尾的 U 是钉钉机器人的关键词，不能删；
 - 某个数据源失败时，另一项照常推送，最后以非零退出码标红任务。
 """
@@ -26,7 +27,7 @@ USER_AGENT = "liijjj-morning/1.0 (+https://github.com/liijjj/liijjj.github.io)"
 TIMEOUT = 20
 RETRIES = 3
 
-WEEKDAYS = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+WEEKDAY_CHARS = ["一", "二", "三", "四", "五", "六", "日"]
 KZZ_API = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 
 # AQI 等级颜色 emoji，和天气页 AQI 数字的颜色（site.css 的 .aqi-c1 ~ .aqi-c6）一致
@@ -104,13 +105,6 @@ def fetch_aqi() -> int | float:
     return int(aqi) if aqi.is_integer() else aqi
 
 
-def format_kzz(rows: list[dict], today: datetime) -> str:
-    names = "、".join(
-        str(row.get("SECURITY_NAME_ABBR") or row.get("SECURITY_CODE")) for row in rows
-    )
-    return f"{today.month}月{today.day}日{WEEKDAYS[today.weekday()]}的{names}"
-
-
 def aqi_emoji(aqi: int | float) -> str:
     for limit, emoji in AQI_LEVELS:
         if aqi <= limit:
@@ -118,24 +112,41 @@ def aqi_emoji(aqi: int | float) -> str:
     return AQI_LEVELS[-1][1]
 
 
+def aqi_color_text(aqi: int | float) -> str:
+    """例如 衢aqi🔴152。"""
+    return f"衢aqi{aqi_emoji(aqi)}{aqi}"
+
+
 def format_aqi(aqi: int | float, now: datetime) -> str:
-    """例如 261230衢州🔴152。"""
-    return f"{now:%y%m%d}衢州{aqi_emoji(aqi)}{aqi}"
+    """例如 1230衢aqi🔴152。"""
+    return f"{now:%m%d}{aqi_color_text(aqi)}"
 
 
-def build_message(kzz_text: str | None, aqi_text: str | None) -> tuple[str, str] | None:
-    """拼出钉钉 markdown 消息的 (title, text)；没有任何内容时返回 None。"""
-    parts = []
-    if aqi_text:
-        parts.append(aqi_text)
-    if kzz_text:
-        parts.append(kzz_text)
-    if not parts:
+def format_kzz(now: datetime) -> str:
+    """例如 1230三有债，三表示周三。"""
+    return f"{now:%m%d}{WEEKDAY_CHARS[now.weekday()]}有债"
+
+
+def build_message(now: datetime, kzz: bool, aqi: int | float | None) -> tuple[str, str] | None:
+    """拼出钉钉 markdown 消息的 (title, text)；没有任何内容时返回 None。
+
+    两项并列时标题共用开头的日期，正文每行各带日期：
+        标题：1230三有债、衢aqi🔴152
+        正文：1230三有债
+             1230衢aqi🔴152U
+    """
+    lines = []
+    title_parts = []
+    if kzz:
+        lines.append(format_kzz(now))
+        title_parts.append(format_kzz(now))
+    if aqi is not None:
+        lines.append(format_aqi(aqi, now))
+        title_parts.append(aqi_color_text(aqi) if kzz else format_aqi(aqi, now))
+    if not lines:
         return None
-    title = "；".join(parts)
     # 正文末尾的 U 是钉钉机器人的关键词，不能删
-    text = "\n\n".join(parts) + "U"
-    return title, text
+    return "、".join(title_parts), "\n".join(lines) + "U"
 
 
 def push(webhook: str, title: str, text: str) -> dict:
@@ -161,31 +172,35 @@ def main() -> int:
     today = now.strftime("%Y-%m-%d")
     failed = False
 
-    kzz_text: str | None = None
+    kzz_today = False
     try:
         rows = fetch_kzz(today)
         if rows:
-            kzz_text = format_kzz(rows, now)
-            print(f"检测到今日可转债申购：{kzz_text}")
+            kzz_today = True
+            names = "、".join(
+                str(row.get("SECURITY_NAME_ABBR") or row.get("SECURITY_CODE"))
+                for row in rows
+            )
+            print(f"检测到今日可转债申购：{format_kzz(now)}（{names}）")
         else:
             print(f"今日（{today}）没有可转债申购。")
     except Exception as exc:  # noqa: BLE001 - 失败要让任务变红，但不影响 AQI 推送
         failed = True
         print(f"可转债接口失败：{exc}", file=sys.stderr)
 
-    aqi_alert: str | None = None
+    aqi_alert: int | float | None = None
     try:
         aqi = fetch_aqi()
         if aqi > AQI_THRESHOLD:
-            aqi_alert = format_aqi(aqi, now)
-            print(f"衢州 AQI = {aqi}，大于 {AQI_THRESHOLD}，需要提醒：{aqi_alert}")
+            aqi_alert = aqi
+            print(f"衢州 AQI = {aqi}，大于 {AQI_THRESHOLD}，需要提醒：{format_aqi(aqi, now)}")
         else:
             print(f"衢州 AQI = {aqi}，未超过 {AQI_THRESHOLD}，不提醒。")
     except Exception as exc:  # noqa: BLE001 - 失败要让任务变红，但不影响可转债推送
         failed = True
         print(f"WAQI 失败：{exc}", file=sys.stderr)
 
-    message = build_message(kzz_text, aqi_alert)
+    message = build_message(now, kzz_today, aqi_alert)
     if message is None:
         print("不满足推送条件，不推送钉钉。")
         return 1 if failed else 0
