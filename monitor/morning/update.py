@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""检查衢州 AQI 与可转债申购，满足条件时推送钉钉。
+"""检查衢州 AQI、可转债申购与节前馒头提醒，满足条件时推送钉钉。
 
 - 触发时间由 workflow 的 cron 决定（北京时间 07:33 和 15:33）；
-- morning 模式：检查当天可转债申购（有新债）+ 衢州 AQI；
+- morning 模式：新债 + 节前馒头提醒（提前 2 天）+ 衢州 AQI；
 - aqi 模式：只检查衢州 AQI（15:33 下午复查用）；
 - 衢州 AQI 来自 WAQI（与天气页同源），取 data.aqi，严格大于 120 才提醒；
 - 当天已经成功推送过含 AQI 的消息后，后面的检查不再推 AQI
-  （只推送了「有新债」不算），日期记在 --state 指定的 JSON 文件里；
-- 两项都有时合并推送一条（可转债在前），标题不带关键词 U；
-- 正文每行带检查时间（YYYYMMDD周XHH:MM），关键词 U 固定在最后一行行末，不能删；
-- 某个数据源失败时，另一项照常推送，最后以非零退出码标红任务。
+  （只推送了「有新债」或「馒头」不算），日期记在 --state 指定的 JSON 文件里；
+- 馒头提醒来自 holiday-cn（每天自动抓国务院公告），在放假前 2 天的早上提醒，
+  连续合并的假期只提醒一次；当天是否已推送同样记在 state 文件里；
+- 标题按「1 新债、2 节日、3 空气」排，以 MMDD周X 开头；
+- 正文不同项目各占一行，顺序相同；关键词 U 固定在最后一行行末，不能删；
+- 某个数据源失败时，其他项照常推送，最后以非零退出码标红任务。
 
-消息示例（两项都有）：
-    标题：1230周三有债、衢气🔴152
+消息示例（2026-12-30 三项都有时）：
+    标题：1230周三有债、元旦馒头、衢气🔴152
     正文：20261230周三07:33有新债
+         20261230周三07:33元旦馒头，270101周五-270103周日休息
          20261230周三07:34衢州aqi=🔴152U
 """
 
@@ -27,7 +30,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 CST = timezone(timedelta(hours=8))
@@ -37,6 +40,14 @@ RETRIES = 3
 
 WEEKDAY_CHARS = ["一", "二", "三", "四", "五", "六", "日"]
 KZZ_API = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+
+# holiday-cn：每天自动抓国务院公告的免费节假日数据（MIT），按年一个 JSON
+HOLIDAY_URLS = (
+    "https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/{year}.json",
+    "https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/{year}.json",
+)
+# 调休补班日只认假期前后 30 天内的同名上班日，避免混入相邻年份的同名假期
+MAKEUP_WINDOW_DAYS = 30
 
 # AQI 等级颜色 emoji，和天气页 AQI 数字的颜色（site.css 的 .aqi-c1 ~ .aqi-c6）一致
 AQI_LEVELS = [
@@ -113,6 +124,92 @@ def fetch_aqi() -> int | float:
     return int(aqi) if aqi.is_integer() else aqi
 
 
+def fetch_holiday_year(year: int) -> dict[date, dict]:
+    """读取 holiday-cn 某一年的数据；主地址失败时换 jsDelivr。"""
+    errors = []
+    for template in HOLIDAY_URLS:
+        url = template.format(year=year)
+        try:
+            payload = fetch_json(url)
+            raw_days = payload.get("days")
+            if not isinstance(raw_days, list):
+                raise RuntimeError("返回内容缺少 days")
+            days: dict[date, dict] = {}
+            for item in raw_days:
+                if not isinstance(item, dict) or not isinstance(item.get("date"), str):
+                    continue
+                try:
+                    day = date.fromisoformat(item["date"])
+                except ValueError:
+                    continue
+                days[day] = {
+                    "name": str(item.get("name") or ""),
+                    "isOffDay": bool(item.get("isOffDay")),
+                }
+            return days
+        except Exception as exc:  # noqa: BLE001 - 换下一个源
+            errors.append(f"{url}：{exc}")
+    raise RuntimeError("；".join(errors)[:300])
+
+
+def load_holiday_days(today: date) -> dict[date, dict]:
+    """读取当年与次年的节假日数据；次年文件通常 11 月后才发布。"""
+    days = fetch_holiday_year(today.year)
+    try:
+        days.update(fetch_holiday_year(today.year + 1))
+    except Exception as exc:  # noqa: BLE001 - 12 月的假期安排可能在下一年的文件里
+        if today.month == 12:
+            raise RuntimeError(f"holiday-cn {today.year + 1} 获取失败：{exc}") from None
+        print(f"次年节假日数据暂不可用（{exc}），不影响判断。", file=sys.stderr)
+    return days
+
+
+def short_holiday_name(name: str) -> str:
+    """标题里的节日简称：清明节 -> 清明，国庆节、中秋节 -> 国庆，春节保持 春节。"""
+    first = name.split("、")[0].strip()
+    if first.endswith("节") and first != "春节":
+        first = first[:-1]
+    return first
+
+
+def find_mantou(today: date, days: dict[date, dict]) -> dict | None:
+    """今天正好是某个连续假期开始前 2 天时返回假期信息，否则返回 None。
+
+    连续休息（含多个节日合并）从第一天开始算起，只在假期块开始时提醒一次。
+    """
+    start = today + timedelta(days=2)
+    entry = days.get(start)
+    if not entry or not entry["isOffDay"]:
+        return None
+    before = days.get(start - timedelta(days=1))
+    if before and before["isOffDay"]:
+        return None
+
+    end = start
+    names = {entry["name"]}
+    while True:
+        nxt = days.get(end + timedelta(days=1))
+        if not nxt or not nxt["isOffDay"]:
+            break
+        end += timedelta(days=1)
+        names.add(nxt["name"])
+
+    makeup = sorted(
+        d
+        for d, item in days.items()
+        if not item["isOffDay"]
+        and item["name"] in names
+        and start - timedelta(days=MAKEUP_WINDOW_DAYS) <= d <= end + timedelta(days=MAKEUP_WINDOW_DAYS)
+    )
+    return {
+        "name": entry["name"],
+        "short": short_holiday_name(entry["name"]),
+        "start": start,
+        "end": end,
+        "makeup": makeup,
+    }
+
+
 def aqi_emoji(aqi: int | float) -> str:
     for limit, emoji in AQI_LEVELS:
         if aqi <= limit:
@@ -120,19 +217,19 @@ def aqi_emoji(aqi: int | float) -> str:
     return AQI_LEVELS[-1][1]
 
 
-def weekday_cn(now: datetime) -> str:
+def weekday_cn(d: datetime | date) -> str:
     """例如 周三。"""
-    return f"周{WEEKDAY_CHARS[now.weekday()]}"
+    return f"周{WEEKDAY_CHARS[d.weekday()]}"
+
+
+def fmt_short_date(d: date) -> str:
+    """例如 270101周五。"""
+    return f"{d:%y%m%d}{weekday_cn(d)}"
 
 
 def aqi_color_text(aqi: int | float) -> str:
     """标题里的 AQI 部分，例如 衢气🔴152。"""
     return f"衢气{aqi_emoji(aqi)}{aqi}"
-
-
-def format_kzz_title(now: datetime) -> str:
-    """标题里的新债部分，例如 1230周三有债。"""
-    return f"{now:%m%d}{weekday_cn(now)}有债"
 
 
 def format_kzz_line(now: datetime) -> str:
@@ -148,39 +245,55 @@ def format_aqi_line(aqi: int | float, now: datetime) -> str:
     )
 
 
+def format_mantou_line(plan: dict, now: datetime) -> str:
+    """正文里的馒头行（不含关键词 U），例如：
+    20270203周三07:33春节馒头，270205周五-270213周六休息，270131周日、270214周日补班
+    """
+    start, end = plan["start"], plan["end"]
+    if start == end:
+        rest = f"{fmt_short_date(start)}休息"
+    else:
+        rest = f"{fmt_short_date(start)}-{fmt_short_date(end)}休息"
+    parts = [f"{now:%Y%m%d}{weekday_cn(now)}{now:%H:%M}{plan['short']}馒头", rest]
+    if plan["makeup"]:
+        parts.append("、".join(fmt_short_date(d) for d in plan["makeup"]) + "补班")
+    return "，".join(parts)
+
+
 def build_message(
-    kzz_at: datetime | None, aqi: int | float | None, aqi_at: datetime | None
+    now: datetime,
+    kzz_at: datetime | None,
+    aqi: int | float | None,
+    aqi_at: datetime | None,
+    mantou: tuple[datetime, dict] | None = None,
 ) -> tuple[str, str] | None:
     """拼出钉钉 markdown 消息的 (title, text)；没有任何内容时返回 None。
 
-    标题永远不带关键词 U，正文最后一行的行末固定带 U：
-        都有时  标题：1230周三有债、衢气🔴152
+    标题以 MMDD周X 开头，按「1 新债、2 节日、3 空气」排；正文各项目各占一行、
+    顺序相同；关键词 U 只放在正文最后一行行末，不能删。例如：
+        都有时  标题：1230周三有债、元旦馒头、衢气🔴152
                 正文：20261230周三07:33有新债
+                     20261230周三07:33元旦馒头，270101周五-270103周日休息
                      20261230周三07:34衢州aqi=🔴152U
-        仅 AQI  标题：1230周三衢气🔴152
-                正文：20261230周三07:34衢州aqi=🔴152U
-        仅新债  标题：1230周三有债
-                正文：20261230周三07:33有新债U
     """
-    if kzz_at is None and aqi is None:
+    if kzz_at is None and aqi is None and mantou is None:
         return None
     if aqi is not None and aqi_at is None:
         raise ValueError("aqi_at is required when aqi is given")
 
-    title_parts = []
+    labels = []
     lines = []
     if kzz_at is not None:
-        title_parts.append(format_kzz_title(kzz_at))
+        labels.append("有债")
         lines.append(format_kzz_line(kzz_at))
+    if mantou is not None:
+        mantou_at, plan = mantou
+        labels.append(f"{plan['short']}馒头")
+        lines.append(format_mantou_line(plan, mantou_at))
     if aqi is not None:
-        # 两项并列时标题共用开头的日期：1230周三有债、衢气🔴152
-        title_parts.append(
-            aqi_color_text(aqi)
-            if kzz_at is not None
-            else f"{aqi_at:%m%d}{weekday_cn(aqi_at)}{aqi_color_text(aqi)}"
-        )
+        labels.append(aqi_color_text(aqi))
         lines.append(format_aqi_line(aqi, aqi_at))
-    title = "、".join(title_parts)
+    title = f"{now:%m%d}{weekday_cn(now)}" + "、".join(labels)
     # 关键词 U 只放在正文最后一行行末，不能删
     text = "\n".join(lines) + "U"
     return title, text
@@ -226,17 +339,17 @@ def push(webhook: str, title: str, text: str) -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="衢州 AQI 与新债的钉钉提醒")
+    parser = argparse.ArgumentParser(description="衢州 AQI、新债与节前馒头的钉钉提醒")
     parser.add_argument(
         "--mode",
         choices=("morning", "aqi"),
         default="morning",
-        help="morning：新债 + AQI；aqi：只检查 AQI",
+        help="morning：新债 + 馒头 + AQI；aqi：只检查 AQI",
     )
     parser.add_argument(
         "--state",
         default="",
-        help="记录当天是否已推送过 AQI 的 JSON 文件",
+        help="记录当天是否已推送过 AQI / 馒头提醒的 JSON 文件",
     )
     args = parser.parse_args()
 
@@ -245,9 +358,11 @@ def main() -> int:
     state_path = Path(args.state) if args.state else None
     state = load_state(state_path)
     aqi_pushed_today = state.get("aqi_pushed_date") == today
+    mantou_pushed_today = state.get("mantou_pushed_date") == today
     failed = False
 
     kzz_at: datetime | None = None
+    mantou: tuple[datetime, dict] | None = None
     if args.mode == "morning":
         try:
             rows = fetch_kzz(today)
@@ -260,11 +375,26 @@ def main() -> int:
                 print(f"检测到今日可转债申购：{names}")
             else:
                 print(f"今日（{today}）没有可转债申购。")
-        except Exception as exc:  # noqa: BLE001 - 失败要让任务变红，但不影响 AQI 推送
+        except Exception as exc:  # noqa: BLE001 - 失败要让任务变红，但不影响其他推送
             failed = True
             print(f"可转债接口失败：{exc}", file=sys.stderr)
+
+        if mantou_pushed_today:
+            print(f"今天（{today}）已经推送过馒头提醒，本次不再推送。")
+        else:
+            try:
+                plan = find_mantou(now.date(), load_holiday_days(now.date()))
+                if plan is not None:
+                    mantou_at = datetime.now(CST)
+                    mantou = (mantou_at, plan)
+                    print(f"检测到放假前 2 天：{format_mantou_line(plan, mantou_at)}")
+                else:
+                    print("今天不是任何假期开始前 2 天，不提醒馒头。")
+            except Exception as exc:  # noqa: BLE001 - 失败要让任务变红，但不影响其他推送
+                failed = True
+                print(f"节假日数据失败：{exc}", file=sys.stderr)
     else:
-        print("本次只检查 AQI，不检查可转债。")
+        print("本次只检查 AQI，不检查可转债和馒头。")
 
     aqi_alert: int | float | None = None
     aqi_at: datetime | None = None
@@ -279,11 +409,11 @@ def main() -> int:
                 print(f"衢州 AQI = {aqi}，大于 {AQI_THRESHOLD}，需要提醒：{format_aqi_line(aqi, aqi_at)}")
             else:
                 print(f"衢州 AQI = {aqi}，未超过 {AQI_THRESHOLD}，不提醒。")
-        except Exception as exc:  # noqa: BLE001 - 失败要让任务变红，但不影响可转债推送
+        except Exception as exc:  # noqa: BLE001 - 失败要让任务变红，但不影响其他推送
             failed = True
             print(f"WAQI 失败：{exc}", file=sys.stderr)
 
-    message = build_message(kzz_at, aqi_alert, aqi_at)
+    message = build_message(now, kzz_at, aqi_alert, aqi_at, mantou)
     if message is None:
         print("不满足推送条件，不推送钉钉。")
         return 1 if failed else 0
@@ -301,10 +431,16 @@ def main() -> int:
         return 1
 
     print(f"钉钉推送成功：{title}")
+    state_changed = False
     if aqi_alert is not None and state_path is not None:
         state["aqi_pushed_date"] = today
+        state_changed = True
+    if mantou is not None and state_path is not None:
+        state["mantou_pushed_date"] = today
+        state_changed = True
+    if state_changed:
         save_state(state_path, state)
-        print(f"已记录今天（{today}）推送过 AQI。")
+        print(f"已记录今天（{today}）推送过 AQI / 馒头提醒。")
     return 1 if failed else 0
 
 
