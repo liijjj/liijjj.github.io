@@ -15,9 +15,9 @@
 
 消息示例（2026-12-30 三项都有时）：
     标题：1230周三有债、元旦馒头、衢气🔴152
-    正文：20261230周三07:33有新债
-         20261230周三07:33元旦馒头，270101周五-270103周日休息
-         20261230周三07:34衢州aqi=🔴152U
+    正文：261230周三07:33有新债
+         261230周三07:33元旦馒头，270101周五-270103周日休息
+         261230周三07:34衢州aqi🔴152U
 """
 
 from __future__ import annotations
@@ -233,28 +233,28 @@ def aqi_color_text(aqi: int | float) -> str:
 
 
 def format_kzz_line(now: datetime) -> str:
-    """正文里的新债行（不含关键词 U），例如 20261230周三07:33有新债。"""
-    return f"{now:%Y%m%d}{weekday_cn(now)}{now:%H:%M}有新债"
+    """正文里的新债行（不含关键词 U），例如 261230周三07:33有新债。"""
+    return f"{now:%y%m%d}{weekday_cn(now)}{now:%H:%M}有新债"
 
 
 def format_aqi_line(aqi: int | float, now: datetime) -> str:
-    """正文里的 AQI 行（不含关键词 U），例如 20261230周三07:34衢州aqi=🔴152。"""
+    """正文里的 AQI 行（不含关键词 U），例如 261230周三07:34衢州aqi🔴152。"""
     return (
-        f"{now:%Y%m%d}{weekday_cn(now)}{now:%H:%M}"
-        f"衢州aqi={aqi_emoji(aqi)}{aqi}"
+        f"{now:%y%m%d}{weekday_cn(now)}{now:%H:%M}"
+        f"衢州aqi{aqi_emoji(aqi)}{aqi}"
     )
 
 
 def format_mantou_line(plan: dict, now: datetime) -> str:
     """正文里的馒头行（不含关键词 U），例如：
-    20270203周三07:33春节馒头，270205周五-270213周六休息，270131周日、270214周日补班
+    270203周三07:33春节馒头，270205周五-270213周六休息，270131周日、270214周日补班
     """
     start, end = plan["start"], plan["end"]
     if start == end:
         rest = f"{fmt_short_date(start)}休息"
     else:
         rest = f"{fmt_short_date(start)}-{fmt_short_date(end)}休息"
-    parts = [f"{now:%Y%m%d}{weekday_cn(now)}{now:%H:%M}{plan['short']}馒头", rest]
+    parts = [f"{now:%y%m%d}{weekday_cn(now)}{now:%H:%M}{plan['short']}馒头", rest]
     if plan["makeup"]:
         parts.append("、".join(fmt_short_date(d) for d in plan["makeup"]) + "补班")
     return "，".join(parts)
@@ -272,9 +272,9 @@ def build_message(
     标题以 MMDD周X 开头，按「1 新债、2 节日、3 空气」排；正文各项目各占一行、
     顺序相同；关键词 U 只放在正文最后一行行末，不能删。例如：
         都有时  标题：1230周三有债、元旦馒头、衢气🔴152
-                正文：20261230周三07:33有新债
-                     20261230周三07:33元旦馒头，270101周五-270103周日休息
-                     20261230周三07:34衢州aqi=🔴152U
+                正文：261230周三07:33有新债
+                     261230周三07:33元旦馒头，270101周五-270103周日休息
+                     261230周三07:34衢州aqi🔴152U
     """
     if kzz_at is None and aqi is None and mantou is None:
         return None
