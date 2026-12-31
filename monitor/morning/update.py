@@ -14,7 +14,7 @@
 - 某个数据源失败时，其他项照常推送，最后以非零退出码标红任务。
 
 消息示例（2026-12-30 三项都有时）：
-    标题：1230周三有债、元旦馒头、衢气🔴152
+    标题：1230周三有💰、元旦🍞、衢气🔴152
     正文：261230周三07:33有新债
          261230周三07:33元旦馒头，270101周五-270103周日休息
          261230周三07:34衢州aqi🔴152U
@@ -269,9 +269,10 @@ def build_message(
 ) -> tuple[str, str] | None:
     """拼出钉钉 markdown 消息的 (title, text)；没有任何内容时返回 None。
 
-    标题以 MMDD周X 开头，按「1 新债、2 节日、3 空气」排；正文各项目各占一行、
-    顺序相同；关键词 U 只放在正文最后一行行末，不能删。例如：
-        都有时  标题：1230周三有债、元旦馒头、衢气🔴152
+    标题以 MMDD周X 开头，按「1 新债、2 节日、3 空气」排，标题里「债」用 💰、
+    「馒头」用 🍞，正文保持文字；正文各项目各占一行、顺序相同；
+    关键词 U 只放在正文最后一行行末，不能删。例如：
+        都有时  标题：1230周三有💰、元旦🍞、衢气🔴152
                 正文：261230周三07:33有新债
                      261230周三07:33元旦馒头，270101周五-270103周日休息
                      261230周三07:34衢州aqi🔴152U
@@ -284,11 +285,11 @@ def build_message(
     labels = []
     lines = []
     if kzz_at is not None:
-        labels.append("有债")
+        labels.append("有💰")
         lines.append(format_kzz_line(kzz_at))
     if mantou is not None:
         mantou_at, plan = mantou
-        labels.append(f"{plan['short']}馒头")
+        labels.append(f"{plan['short']}🍞")
         lines.append(format_mantou_line(plan, mantou_at))
     if aqi is not None:
         labels.append(aqi_color_text(aqi))
